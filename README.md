@@ -78,3 +78,59 @@ func main() {
 ```
 
 可运行示例见 [example/simple](example/simple)（每个标签都用了一遍）与 [example/watch](example/watch)。
+
+## 标签总览
+
+| tag                   | 作用                                                       |
+| --------------------- | ---------------------------------------------------------- |
+| `nacos-data-id`     | 该字段子树的数据源，任意层级可用，多层重声明时内层覆盖外层 |
+| `nacos-group`       | 覆盖该字段子树的 group，缺省用 DSN 的`group`             |
+| `nacos-namespace`   | 覆盖该字段子树的 namespace，缺省用 DSN 的`namespace`     |
+| `nacos-default`     | 字段仍是零值时填入的默认值                                 |
+| `nacos-required`    | 默认值生效后仍为零值则报错，错误里带字段路径与 dataId      |
+| `nacos-description` | 供`GetDescription` 输出的说明                            |
+| `nacos-layout`      | 默认值转`time.Time` 等类型时使用的时间布局               |
+| `nacos-separator`   | 默认值转 slice / map 时使用的分隔符，缺省`,`             |
+
+除上述标签外，字段的键名照常由 `yaml` / `json` / `toml` tag 决定。
+
+## DSN 规范
+
+```
+nacos://user:pass@host:8848?namespace=ns&group=g&timeoutMs=5000&logDir=/tmp/nacos/log&cacheDir=/tmp/nacos/cache&logLevel=debug&notLoadCacheAtStart=true&appName=xxx
+```
+
+- 只支持 `nacos://` scheme 与单台 `host:port`。
+- **path 必须为空**：dataId 由 `nacos-data-id` 标签声明，写成 `nacos://host:8848/app.yaml` 会直接报错。
+
+| query 参数              | 默认值               | 说明                          |
+| ----------------------- | -------------------- | ----------------------------- |
+| `namespace`           | `""`               | 默认 namespace，空串即 public |
+| `group`               | `DEFAULT_GROUP`    | 默认 group                    |
+| `timeoutMs`           | SDK 默认             | Nacos 客户端超时（毫秒）      |
+| `logDir`              | `/tmp/nacos/log`   | Nacos SDK 日志目录            |
+| `cacheDir`            | `/tmp/nacos/cache` | Nacos SDK 本地缓存目录        |
+| `logLevel`            | SDK 默认             | Nacos SDK 日志级别            |
+| `notLoadCacheAtStart` | SDK 默认             | 启动时不加载本地缓存          |
+| `appName`             | SDK 默认             | Nacos 客户端 appName          |
+
+用户名和密码通过 DSN 的 userinfo 传递（`nacos://admin:nacos@host:8848`）。已知参数的非法值（非数字 `timeoutMs`、非布尔 `notLoadCacheAtStart`、非法端口等）会直接报错，未知 query 参数忽略。不同 namespace 会各自建立一个客户端，group 只影响请求参数。
+
+## 取值规则
+
+1. **解析顺序**：先解析外层 dataId，再解析内层 dataId，因此内层文档里出现的键会覆盖外层同名键。
+2. **数据源继承**：字段使用离它最近的、带 `nacos-data-id` 的祖先（含自身）作为数据源；同一个 `(namespace, group, dataId)` 只请求一次并复用内容。
+3. **没有数据源的字段**：整棵子树保持零值，不套默认值也不做必填校验；但子树内自带 `nacos-data-id` 的字段照常生效。
+4. **空内容**：某个 dataId 取到空内容（或配置不存在）时视为空文档，跳过解析，直接进入默认值与必填校验。
+5. **默认值**：字段仍为零值时套用 `nacos-default`，转换规则与 cleanenv 一致（string、bool、int、uint、float、duration、time、slice、map、`encoding.TextUnmarshaler`），字段实现了 `SetValue(string) error` 时交给它处理；slice / map 用 `nacos-separator` 切分，时间类型用 `nacos-layout`。
+6. **必填校验**：默认值处理完之后，`nacos-required` 字段仍为零值就报错，例如：
+
+```
+cleannacos: field "Database.Host" is required but no value was found in config "db.yaml" (group "DATABASE", namespace "")
+```
+
+解析失败同样会带上数据源：
+
+```
+cleannacos: parse config "db.yaml" (group "DATABASE", namespace "") as yaml: ...
+```
