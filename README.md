@@ -134,3 +134,74 @@ cleannacos: field "Database.Host" is required but no value was found in config "
 ```
 cleannacos: parse config "db.yaml" (group "DATABASE", namespace "") as yaml: ...
 ```
+
+## 变更监听
+
+`Watch` 会先注册结构体声明的全部 Nacos listener，再立即拉取一次基线快照并**同步**回调，因此 `Watch` 返回时回调至少已经被调用过一次；之后任一数据源变更都会重新拉取全部数据源并整体重建，回调之间串行化：
+
+```go
+type Config struct {
+	Server struct {
+		Addr string `yaml:"addr" nacos-default:"localhost:8080"`
+	} `nacos-data-id:"server.yaml"`
+
+	Redis struct {
+		Addr string `yaml:"addr" nacos-default:"127.0.0.1:6379"`
+	} `nacos-data-id:"redis.yaml"`
+}
+
+var current atomic.Pointer[Config]
+
+stop, err := cleannacos.Watch(ctx, dsn, func(conf *Config) {
+	current.Store(conf) // 回调已串行化，atomic 替换即可
+})
+if err != nil {
+	return err
+}
+defer func() { _ = stop(ctx) }()
+
+cfg := current.Load() // 此时已是基线快照
+```
+
+行为约定：
+
+- 只有内容真的变了才回调；同一内容重复推送会被去重。
+- 坏内容（解析失败）只走 `errorHandler`，不回调，并保留上一次成功的快照。
+- 未提供 `WithErrorHandler` 时默认用 `slog.Error` 输出。
+- 取消传给 `Watch` 的 `ctx` 会静默停止；`StopFunc` 幂等，首次调用取消全部 listener 并关闭全部客户端。
+- 基线拉取失败（网络错误 / 内容解析失败）时，`Watch` 取消 listener、关闭客户端并返回错误。
+
+## API
+
+```go
+// 读取结构体声明的全部 Nacos 配置
+func ReadConfig(ctx context.Context, dsn string, cfg interface{}) error
+
+// 手动重新拉取并全量重合并（无监听器的刷新场景）
+func UpdateConfig(ctx context.Context, dsn string, cfg interface{}) error
+
+// 列出配置项：dataId:键路径 + 说明 + 默认值 + 必填标记
+func GetDescription(cfg interface{}, headerText *string) (string, error)
+
+// 变更监听：泛型回调「新的 *T」
+type StopFunc func(ctx context.Context) error
+type ErrFunc func(err error)
+type WatchOption func(*watchOptions)
+
+func WithErrorHandler(errFunc ErrFunc) WatchOption
+func Watch[T any](ctx context.Context, dsn string, notify func(conf *T), options ...WatchOption) (StopFunc, error)
+
+// 自定义默认值转换；解析器与常量
+type Setter interface {
+	SetValue(string) error
+}
+
+const DefaultSeparator = ","
+
+func ParseYAML(r io.Reader, cfg interface{}) error
+func ParseJSON(r io.Reader, cfg interface{}) error
+func ParseTOML(r io.Reader, cfg interface{}) error
+```
+
+同时导出的标签常量：`TagNacosDataID`、`TagNacosGroup`、`TagNacosNamespace`、`TagNacosDefault`、`TagNacosRequired`、`TagNacosDescription`、`TagNacosLayout`、`TagNacosSeparator`。
+
