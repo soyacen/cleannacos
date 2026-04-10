@@ -205,3 +205,63 @@ func ParseTOML(r io.Reader, cfg interface{}) error
 
 同时导出的标签常量：`TagNacosDataID`、`TagNacosGroup`、`TagNacosNamespace`、`TagNacosDefault`、`TagNacosRequired`、`TagNacosDescription`、`TagNacosLayout`、`TagNacosSeparator`。
 
+## 开发
+
+```bash
+make all                 # fmt-check + vet + test
+make test                # 单元测试
+make race                # 单元测试（-race）
+make lint                # fmt-check + vet + golangci-lint
+make tidy                # go mod tidy
+
+# 集成测试：需要可用的 Nacos，未设置环境变量则自动跳过
+CLEANNACOS_TEST_ADDR=127.0.0.1:8848 make integration-test
+```
+
+### 用 Docker 起一个本地 Nacos
+
+仓库自带的 `docker-compose.yml` 会启动一个单机 Nacos（`nacos/nacos-server:v2.5.2`，与 CI 同版本，关闭鉴权，数据不落盘），需要本机 Docker 已启动：
+
+| 命令                            | 作用                                                                   |
+| ------------------------------- | ---------------------------------------------------------------------- |
+| `make nacos-up`               | 后台启动 Nacos（容器名`cleannacos-nacos`，默认映射 8848/9848）       |
+| `make nacos-wait`             | 轮询就绪探针，最多等 120 秒                                            |
+| `make integration-test-local` | 起 Nacos → 等就绪 → 跑集成测试 → 无论成败都清理容器                 |
+| `make example-e2e`            | 往 Nacos 写入示例配置，实际运行`example/simple` 与 `example/watch` |
+| `make verify-local`           | 上面两步合起来：一次命令完成集成测试 + 示例端到端，结束后自动清理      |
+| `make nacos-down`             | 停掉容器并删除其中的数据                                               |
+
+```bash
+make verify-local        # 推荐：一条命令完成真实 Nacos 验证
+make nacos-up            # 或者手动控制生命周期
+make example-e2e
+make nacos-down
+```
+
+默认端口是 8848/9848，可以整体挪开（Nacos SDK 用 HTTP 端口 +1000 推导 gRPC，所以 gRPC 端口会跟着走，集成测试地址也自动跟随）：
+
+```bash
+make verify-local NACOS_HTTP_PORT=18848
+```
+
+如果 8848 已被别的服务占用（例如本机另有一个 Nacos 容器），`nacos-up` 会直接报端口冲突，用上面的方式换端口即可。
+
+集成测试支持的环境变量：
+
+| 变量                         | 必填 | 说明                                                    |
+| ---------------------------- | ---- | ------------------------------------------------------- |
+| `CLEANNACOS_TEST_ADDR`     | 是   | Nacos 地址，格式`host:port`；未设置则跳过全部集成测试 |
+| `CLEANNACOS_TEST_USERNAME` | 否   | 开启鉴权时的用户名                                      |
+| `CLEANNACOS_TEST_PASSWORD` | 否   | 开启鉴权时的密码                                        |
+
+## 已知限制
+
+- 只有 `nacos://` 单一主机 DSN，不支持多地址集群列表，也不提供 `file://` 或环境变量数据源。
+- 一个字段只能声明一个 dataId，不支持同一字段按顺序合并多个 dataId。
+- 没有可追溯数据源的字段会被静默跳过，不做校验；需要用 `nacos-required` 表达必填时，请确保该字段在某个 `nacos-data-id` 子树内。
+- `Watch` 的 `T` 需要是 struct。
+- 依赖的 nacos-sdk-go v2.3.5 在 `RpcClient.Shutdown` 中删除全局 client map 时没有加锁，而 `CreateClient` 读取该 map 时加锁，因此**在 `-race` 构建下**，「监听中关闭客户端」（即 `StopFunc` / 取消 `Watch` 的 ctx）可能报告一条发生在 SDK 内部的 data race，堆栈落在 `nacos-sdk-go` 的 `RpcClient.Shutdown` 与 `CreateClient` 上。这是上游缺陷，本库无法在自身代码里消除；单元测试仍然全程开启 `-race`，集成测试与 CI 的集成 job 因此不启用 `-race`。
+
+## 许可证
+
+MIT License，见 [LICENSE](LICENSE)。
